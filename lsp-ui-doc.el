@@ -89,6 +89,21 @@ takes effect when a buffer is started."
   :type 'boolean
   :group 'lsp-ui-doc)
 
+(defcustom lsp-ui-doc-content-priority 'prefer-docs
+  "Strategy for prioritizing content when LSP returns multiple items.
+- 'prefer-docs: Show documentation, exclude signatures (default)
+- 'prefer-all: Show all content including signatures
+- 'prefer-markdown: Prioritize markdown content, minimize code
+
+This option provides finer-grained control than
+`lsp-ui-doc-include-signature' and better handles LSP servers
+that return all hover items with a language property (e.g.,
+python-lsp-server)."
+  :type '(choice (const :tag "Documentation only" prefer-docs)
+                 (const :tag "Show everything" prefer-all)
+                 (const :tag "Prefer markdown" prefer-markdown))
+  :group 'lsp-ui-doc)
+
 (defcustom lsp-ui-doc-position 'top
   "Where to display the doc when moving the point cursor.
 This affects the position of the documentation when
@@ -344,14 +359,263 @@ Because some variables are buffer local.")
       ;; For default element content
       (t (lsp--render-element (lsp-ui-doc--inline-formatted-string string)))))))
 
+;;; ============================================================================
+;;; Content Type Detection Constants
+;;; ============================================================================
+
+(defconst lsp-ui-doc--signature-length-short 100
+  "Character length threshold for short content (likely signature).")
+
+(defconst lsp-ui-doc--signature-length-long 200
+  "Character length threshold for long content (likely documentation).")
+
+(defconst lsp-ui-doc--score-return-type 30
+  "Confidence score for return type arrow pattern (->).")
+
+(defconst lsp-ui-doc--score-type-annotation 20
+  "Confidence score for type annotation pattern (name: type).")
+
+(defconst lsp-ui-doc--score-function-def 20
+  "Confidence score for function definition pattern (def ...).")
+
+(defconst lsp-ui-doc--score-markdown-headers 30
+  "Confidence score for markdown header pattern (# ## ###).")
+
+(defconst lsp-ui-doc--score-markdown-lists 20
+  "Confidence score for markdown list pattern (- * +).")
+
+(defconst lsp-ui-doc--score-code-blocks 20
+  "Confidence score for markdown code block pattern (```).")
+
+(defconst lsp-ui-doc--score-param-sections 25
+  "Confidence score for parameter/return section pattern.")
+
+(defconst lsp-ui-doc--score-ref-sections 15
+  "Confidence score for example/reference section pattern.")
+
+;;; ============================================================================
+;;; Content Type Detection
+;;; ============================================================================
+
+(defun lsp-ui-doc--detect-content-type (item)
+  "Detect content type of ITEM: 'signature, 'documentation, or 'ambiguous.
+
+Returns (TYPE . CONFIDENCE) where:
+  TYPE is one of: 'signature, 'documentation, 'ambiguous
+  CONFIDENCE is 0-100 indicating classification certainty
+
+Algorithm uses:
+1. Length heuristics: < 100 chars (signature), > 200 chars (documentation)
+2. Pattern analysis for medium-length items (100-200 chars)
+3. Pattern matching for markdown and signatures"
+  (let* ((content (cond
+                   ((stringp item) item)
+                   ((lsp-marked-string? item)
+                    (lsp:marked-string-value item))
+                   (t "")))
+         (language (when (lsp-marked-string? item)
+                     (lsp:marked-string-language item)))
+         (length (length content)))
+
+    ;; Length-based heuristics
+    (cond
+     ;; Short items likely signatures
+     ((< length lsp-ui-doc--signature-length-short)
+      (cons 'signature 80))
+
+     ;; Long items likely documentation
+     ((> length lsp-ui-doc--signature-length-long)
+      (cons 'documentation 80))
+
+     ;; Medium length requires pattern analysis
+     (t
+      (lsp-ui-doc--analyze-patterns content language)))))
+
+(defun lsp-ui-doc--analyze-patterns (content &optional _language)
+  "Analyze CONTENT patterns to classify as signature or documentation.
+
+Returns (TYPE . CONFIDENCE) where TYPE is 'signature or 'documentation.
+
+Pattern scoring:
+- Signature indicators (+30 points each):
+  * Type annotations with -> arrow
+  * Parameter lists with (name: type)
+  * Function signature patterns
+
+- Documentation indicators (+20-30 points each):
+  * Markdown headers (## ###)
+  * List items (- * +)
+  * Code blocks (```)
+  * Parameter sections (Parameters, Args, Returns)
+
+Higher score determines type, with 50 base confidence."
+  (let ((signature-score 0)
+        (doc-score 0))
+
+    ;; Check for signature patterns
+    (when (string-match-p "\\(([a-zA-Z_:]*\\)? *-> *" content)
+      ;; Has return type annotation (e.g., -> str, -> None)
+      (setq signature-score (+ signature-score lsp-ui-doc--score-return-type)))
+
+    (when (string-match-p "\\([a-zA-Z_]+ *: *[^ \n]+\\)" content)
+      ;; Has type annotations (e.g., name: str, x: int)
+      (setq signature-score (+ signature-score lsp-ui-doc--score-type-annotation)))
+
+    (when (and (string-match-p "^def " content)
+               (< (length content) 150))
+      ;; Function definition line
+      (setq signature-score (+ signature-score lsp-ui-doc--score-function-def)))
+
+    ;; Check for documentation patterns
+    (when (string-match-p "^#+ " content)
+      ;; Has markdown headers
+      (setq doc-score (+ doc-score lsp-ui-doc--score-markdown-headers)))
+
+    (when (string-match-p "^- \\|^\\* \\|^+ " content)
+      ;; Has markdown lists
+      (setq doc-score (+ doc-score lsp-ui-doc--score-markdown-lists)))
+
+    (when (string-match-p "```" content)
+      ;; Has markdown code blocks
+      (setq doc-score (+ doc-score lsp-ui-doc--score-code-blocks)))
+
+    (when (string-match-p "##[ \t]*[Pp]arameters\\|##[ \t]*[Aa]rguments\\|##[ \t]*[Rr]eturns" content)
+      ;; Has parameter/return sections
+      (setq doc-score (+ doc-score lsp-ui-doc--score-param-sections)))
+
+    (when (string-match-p "[Ee]xamples?\\|[Nn]otes\\|[Ss]ee also" content)
+      ;; Has example/reference sections
+      (setq doc-score (+ doc-score lsp-ui-doc--score-ref-sections)))
+
+    ;; Determine classification with confidence
+    (let ((difference (abs (- doc-score signature-score))))
+      (cond
+       ;; Clear documentation signature
+       ((> doc-score signature-score)
+        (cons 'documentation (min 90 (+ 50 doc-score))))
+
+       ;; Clear signature signature
+       ((> signature-score doc-score)
+        (cons 'signature (min 90 (+ 50 signature-score))))
+
+       ;; Ambiguous (scores similar)
+       (t
+        (cons 'ambiguous (max 30 (- 100 difference))))))))
+
+(defun lsp-ui-doc--item-value (item)
+  "Return string value from ITEM (string or marked-string)."
+  (if (stringp item) item (lsp:marked-string-value item)))
+
+(defun lsp-ui-doc--fallback-longest (items)
+  "Select best item from ITEMS using longest-item heuristic.
+
+Algorithm:
+1. Calculate length of each item
+2. Sort by length (descending)
+3. If longest is 2x longer than second longest → use it alone
+4. If lengths are similar (< 2x difference) → concatenate top 2
+
+This handles edge cases where all items have a language property
+and the content detection cannot distinguish them clearly."
+  (cond
+   ;; Empty list
+   ((not items)
+    "")
+
+   ;; Single item
+   ((= (length items) 1)
+    (lsp-ui-doc--item-value (car items)))
+
+   ;; Multiple items: apply heuristic
+   (t
+    (let* ((item-with-lengths
+            (mapcar (lambda (item)
+                      (let ((value (lsp-ui-doc--item-value item)))
+                        (cons item (length value))))
+                    (append items nil)))
+           (sorted (sort item-with-lengths
+                        (lambda (a b) (> (cdr a) (cdr b)))))
+           (longest (car sorted))
+           (second-longest (cadr sorted)))
+
+      (if (and second-longest
+               (> (cdr longest) (* 2 (cdr second-longest))))
+          ;; Longest is 2x+ longer: use it alone
+          (lsp-ui-doc--item-value (car longest))
+
+        ;; Lengths similar: concatenate top 2
+        (concat (lsp-ui-doc--item-value (car longest))
+                "\n\n"
+                (lsp-ui-doc--item-value (car second-longest)))))))
+
 (defun lsp-ui-doc--filter-marked-string (list-marked-string)
-  "Filter the LIST-MARKED-STRING."
-  (let ((groups (--separate (and (lsp-marked-string? it)
-                                 (lsp-get-renderer (lsp:marked-string-language it)))
-                            (append list-marked-string nil))))
-    (if lsp-ui-doc-include-signature
-        list-marked-string
-      (cdar groups))))
+  "Filter the LIST-MARKED-STRING.
+
+This function now uses smart content detection to distinguish between
+signatures and documentation, fixing issue #688 where LSP servers
+(e.g., python-lsp-server) return all items with a language property.
+
+The function applies priority selection based on
+`lsp-ui-doc-content-priority':
+- 'prefer-docs: Show documentation only (default)
+- 'prefer-all: Show all content
+- 'prefer-markdown: Prioritize markdown content
+
+If all items are filtered or detection is ambiguous, falls back to
+longest-item heuristic to preserve content."
+  (let* ((items (append list-marked-string nil))
+         ;; Detect content type for each item
+         (classified-items
+          (mapcar (lambda (item)
+                    (cons item (lsp-ui-doc--detect-content-type item)))
+                  items)))
+
+    (cond
+     ;; prefer-all: return everything
+     ((eq lsp-ui-doc-content-priority 'prefer-all)
+      items)
+
+     ;; prefer-docs: filter out signatures
+     ((eq lsp-ui-doc-content-priority 'prefer-docs)
+      (let ((docs
+             (seq-filter (lambda (classified)
+                           (let ((type (car (cdr classified))))
+                             (or (eq type 'documentation)
+                                 (eq type 'ambiguous))))
+                         classified-items)))
+        ;; If no documentation found, use fallback
+        (if (not docs)
+            (list (lsp-ui-doc--fallback-longest items))
+          (mapcar 'car docs))))
+
+     ;; prefer-markdown: prioritize markdown
+     ((eq lsp-ui-doc-content-priority 'prefer-markdown)
+      (let ((docs-items
+             (seq-filter (lambda (classified)
+                           (let ((type (car (cdr classified))))
+                             (memq type '(documentation ambiguous))))
+                         classified-items)))
+        ;; Prefer documentation items (which are markdown-formatted)
+        (if docs-items
+            (mapcar 'car docs-items)
+          ;; No docs found, use fallback
+          (list (lsp-ui-doc--fallback-longest items)))))
+
+     ;; Legacy: respect lsp-ui-doc-include-signature for backward compatibility
+     (lsp-ui-doc-include-signature
+      items)
+
+     ;; Default: filter using detection (documentation only)
+     (t
+      (let ((docs
+             (seq-filter (lambda (classified)
+                           (let ((type (car (cdr classified))))
+                             (eq type 'documentation)))
+                         classified-items)))
+        ;; If no documentation found, use fallback
+        (if (not docs)
+            (list (lsp-ui-doc--fallback-longest items))
+          (mapcar 'car docs)))))))
 
 (defun lsp-ui-doc--extract (contents)
   "Extract the documentation from CONTENTS.
